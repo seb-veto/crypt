@@ -1,1 +1,1 @@
-anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and (certificate leaf[subject.OU] = "9G68SMNHEU" or certificate leaf[subject.OU] = "5NZ4Q7NXJ4") and (identifier "ly.anoma.inbox" or identifier "ly.anoma.inbox.inboxctl")
+anchor apple generic and certificate leaf[subject.OU] = "R2PH7RLBS6" and (identifier "ly.anoma.inbox" or identifier "ly.anoma.inbox.inboxctl")
