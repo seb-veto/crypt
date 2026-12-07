@@ -207,6 +207,10 @@ pub struct App {
     open_request: Option<u64>,
     /// The message being written and those on their way.
     pub composer: Composer,
+    /// Only the latest request to open a saved draft may change the composer.
+    continue_request: Option<u64>,
+    /// Drafts continued from an account's Drafts: the account and entry each one continues.
+    continued: HashMap<String, (String, String)>,
     /// The directory revision the outbox last listed drafts for.
     composer_dir: u64,
     /// "Open in browser" files, removed as the app quits.
@@ -427,6 +431,8 @@ impl App {
             restore_scroll: None,
             restore_cursor: None,
             rested: None,
+            continue_request: None,
+            continued: HashMap::new(),
             when_read: None,
             unsent: Vec::new(),
             followup_notice: None,
@@ -1060,10 +1066,7 @@ impl App {
                     }
                 }
                 Effect::CheckMail => self.check_mail(),
-                Effect::ContinueDraft { account, entry, conversation, had_text } => {
-                    let pending = Pending::Continue { account: account.clone(), conversation, had_text };
-                    let _ = self.submit(Command::ContinueDraft { account, entry }, pending);
-                }
+                Effect::ContinueDraft { account, entry, conversation, local } => self.continue_draft(account, entry, conversation, local, tx.as_deref_mut()),
                 Effect::ShowCc => {
                     if let Some(tx) = tx.as_deref_mut()
                         && self.composer.draft.is_some()
@@ -2856,9 +2859,52 @@ impl App {
         self.save_panes();
     }
 
+    fn continue_at(&self) -> [u64; 3] {
+        let v = self.mail.revisions();
+        [v.selection, v.reply, v.overlay]
+    }
+
+    fn continue_draft(&mut self, account: String, entry: String, conversation: Option<String>, local: bool, tx: Option<&mut Tx>) {
+        if local && self.composer.outbox.draft(&entry).is_some_and(|d| d.account == account) {
+            self.continue_request = None;
+            self.open_saved_draft(account, entry, tx);
+            return;
+        }
+        let at = self.continue_at();
+        if self.continue_request.and_then(|id| self.pending.get(&id)).is_some_and(|p| {
+            matches!(p, Pending::Continue { account: a, entry: e, local: l, at: v, .. } if *a == account && *e == entry && *l == local && *v == at)
+        }) {
+            return;
+        }
+        let command = if local { Command::GetDraft(entry.clone()) } else { Command::ContinueDraft { account: account.clone(), entry: entry.clone() } };
+        self.continue_request = self.submit(command, Pending::Continue { account, entry, conversation, local, at });
+        if self.continue_request.is_none() {
+            self.continue_failed();
+        }
+    }
+
+    fn open_saved_draft(&mut self, account: String, id: String, tx: Option<&mut Tx>) {
+        let Some(d) = self.composer.outbox.draft(&id).filter(|d| d.account == account && !crate::compose::sent_elsewhere(d)) else {
+            self.continue_failed();
+            return;
+        };
+        let conversation = if d.mode == Mode::New { None } else { d.thread_key().filter(|k| k.account == account).map(|k| k.id) };
+        let now = tx.as_deref().map_or_else(|| self.mail.last_now(), Tx::clock);
+        let fx = self.mail.step(Event::OpenOwnDraft { id, account, conversation }, now);
+        self.run(fx, tx);
+    }
+
+    fn continue_failed(&mut self) {
+        let fx = self.mail.compose_notice(NoticeKind::Failed, "Couldn't open the saved draft".to_owned(), None, UndoRef::None, crate::mail::NOTICE_SECS, self.mail.last_now());
+        self.run(fx, None);
+    }
+
     /// Starts a Google sign-in for the form: a new account, or signing one in again.
     /// What the composer was asked to do.
     fn compose(&mut self, act: ComposeAct, mut tx: Option<&mut Tx>) {
+        if matches!(&act, ComposeAct::Open { .. } | ComposeAct::OpenDraft(_) | ComposeAct::Close | ComposeAct::Discard | ComposeAct::Send | ComposeAct::SendDone | ComposeAct::SendLater(_) | ComposeAct::UndoSend(_) | ComposeAct::UndoDiscard) {
+            self.continue_request = None;
+        }
         let now = tx.as_deref().map_or(0.0, Tx::clock);
         // A reply's card comes and goes in the frame it's asked for (the conversation lands its
         // changes at once), but these commits stay animated: the conversation glides to a reply
@@ -2868,6 +2914,7 @@ impl App {
         let card = self.composer.draft.as_ref().is_some_and(|d| d.thread.is_some()) && !self.mail.composing_new();
         let moves = match &act {
             ComposeAct::Open { thread: Some(_), mode } => *mode != Mode::New,
+            ComposeAct::OpenDraft(id) => !self.mail.composing_new() && self.composer.outbox.draft(id).is_some_and(|d| d.thread.is_some()),
             ComposeAct::Close | ComposeAct::Send | ComposeAct::SendLater(_) | ComposeAct::SendDone => card,
             // Undo brings a sent reply's card back into its conversation the way it came.
             ComposeAct::UndoSend(id) => self.composer.outbox.outgoing.iter().any(|o| o.id == *id && o.draft.thread.is_some()),
@@ -2886,29 +2933,35 @@ impl App {
                 if self.composer.draft.is_some() {
                     self.composer.close();
                 }
-                let draft = match thread.as_ref().and_then(|t| self.composer.outbox.draft_for(t).cloned()) {
+                match thread.as_ref().and_then(|t| self.composer.outbox.draft_for(t).cloned()) {
                     // A reply that has to go as a new message (begun_in) opens where it was
                     // begun, as it was written: under this conversation.
                     Some(mut d) => {
                         if d.thread.is_none() {
                             d.thread = d.begun_in.clone();
                         }
-                        d
+                        self.composer.load(d);
                     }
-                    None => self.begin_draft(mode, thread.as_ref()),
-                };
-                self.composer.load(draft);
+                    None => {
+                        let d = self.begin_draft(mode, thread.as_ref());
+                        self.composer.load_new(d);
+                    }
+                }
                 self.say_why_not_sent();
                 self.focus_compose(mode);
             }
             ComposeAct::OpenDraft(id) => {
+                if self.composer.draft.as_ref().is_some_and(|d| d.id == id) {
+                    return;
+                }
                 if let Some(d) = self.composer.outbox.draft(&id).cloned() {
                     if self.composer.draft.is_some() {
                         self.composer.close();
                     }
+                    let mode = d.mode;
                     self.composer.load(d);
                     self.say_why_not_sent();
-                    self.focus_compose(Mode::New);
+                    self.focus_compose(mode);
                 }
             }
             ComposeAct::Close => {
@@ -3087,6 +3140,9 @@ impl App {
                 self.composer.keep_body();
                 if let Some(d) = self.composer.draft.take() {
                     self.mail.leaving_by_own(d.thread_key());
+                    if let Some((account, entry)) = self.continued.get(&d.id) {
+                        self.mail.set_draft_aside(account, entry, true);
+                    }
                     self.composer.outbox.discard(&d.id, crate::compose::now_ms());
                     self.composer.revision += 1;
                     self.mail.compose_closed();
@@ -3113,6 +3169,9 @@ impl App {
             }
             ComposeAct::UndoDiscard => {
                 if let Some(d) = self.composer.outbox.undo_discard() {
+                    if let Some((account, entry)) = self.continued.get(&d.id) {
+                        self.mail.set_draft_aside(account, entry, false);
+                    }
                     let (thread, mode) = (d.thread_key(), d.mode);
                     self.composer.load(d);
                     self.show_composer(thread);
@@ -4044,7 +4103,7 @@ impl App {
                 // This one set aside as it is (it stays in Drafts, changed elsewhere), the other
                 // opened in its place.
                 self.compose(ComposeAct::Close, None);
-                self.run(vec![crate::mail::Effect::ContinueDraft { account, entry, conversation, had_text: false }], None);
+                self.run(vec![crate::mail::Effect::ContinueDraft { account, entry, conversation, local: false }], None);
             }
             Happened::SentElsewhere { thread, entry: _, kept } => {
                 let words = if kept { crate::words::SENT_ELSEWHERE_KEPT } else { crate::words::SENT_ELSEWHERE };
@@ -4692,43 +4751,37 @@ impl App {
             self.discovered(d);
             return;
         }
-        // A server draft continued: the composer takes it as it takes any draft the engine
-        // hands back (its Ask::Get), and it opens where it belongs. Refused (its text isn't
-        // here yet, a read-only account): its conversation opens, as before.
-        if let Pending::Continue { account, conversation, had_text } = p {
-            match result {
-                // A draft whose text didn't come with it (the row showed some): opening it would
-                // put an empty message where the person's was, so its conversation opens instead.
-                Ok(Answer::Draft(d)) if had_text && d.authored_body().trim().is_empty() => {
-                    eprintln!("inbox: a continued draft came back without its text; showing its conversation");
-                    if let Some(conversation) = conversation {
-                        let fx = self.mail.step(Event::OpenConversation { account, conversation }, 0.0);
-                        self.run(fx, None);
-                    }
+        if let Pending::Continue { account, entry, conversation, local, at } = p {
+            if self.continue_request != Some(id) {
+                return;
+            }
+            self.continue_request = None;
+            if self.continue_at() != at {
+                return;
+            }
+            if let Ok(Answer::Draft(mut d)) = result
+                && d.account == account && (!local || d.id == entry)
+            {
+                let draft = d.id.clone();
+                let new = self.composer.outbox.draft(&draft).is_none();
+                if !local {
+                    // A provider new message's thread is just the card itself; its composer
+                    // belongs in the pane. A provider reply stays attached to its conversation.
+                    d.thread = if d.mode == inbox_api::ComposeMode::New { None } else { d.thread.or(conversation) };
                 }
-                Ok(Answer::Draft(mut d)) => {
-                    let id = d.id.clone();
-                    // The engine's continued draft needn't name its conversation; its Drafts row
-                    // did, and the composer files a reply by it.
-                    // A new message opens in the pane (its row named only its own one-message
-                    // thread); a reply in its conversation.
-                    let new = matches!(d.mode, inbox_api::ComposeMode::New);
-                    let conversation = if new { None } else { d.thread.clone().or(conversation) };
-                    d.thread.clone_from(&conversation);
-                    self.composer.outbox.answer(crate::compose::Ask::Get, Ok(Answer::Draft(d)), crate::compose::now_ms());
-                    // Opened from the account: these words are the account's.
-                    self.composer.outbox.from_account(&id);
-                    self.composer.revision += 1;
-                    self.sync_drafts();
-                    let fx = self.mail.step(Event::OpenOwnDraft { id, account, conversation }, 0.0);
-                    self.run(fx, None);
+                if !local {
+                    self.continued.insert(draft.clone(), (account.clone(), entry.clone()));
+                    self.mail.set_draft_aside(&account, &entry, false);
                 }
-                _ => {
-                    if let Some(conversation) = conversation {
-                        let fx = self.mail.step(Event::OpenConversation { account, conversation }, 0.0);
-                        self.run(fx, None);
-                    }
+                self.composer.outbox.answer(crate::compose::Ask::Get, Ok(Answer::Draft(d)), crate::compose::now_ms());
+                if new && !local {
+                    self.composer.outbox.from_account(&draft);
                 }
+                self.composer.revision += 1;
+                self.sync_drafts();
+                self.open_saved_draft(account, draft, None);
+            } else {
+                self.continue_failed();
             }
             return;
         }

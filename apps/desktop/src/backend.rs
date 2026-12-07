@@ -41,9 +41,8 @@ pub enum Pending {
     Rename,
     /// The app's Mac side: the inbox watch for notifications, a check for new mail after a wake.
     Native,
-    /// A server draft continued as the app's own (ContinueDraft): its conversation, opened if
-    /// it can't be.
-    Continue { account: String, conversation: Option<String>, had_text: bool },
+    /// A saved draft opened by ID: GetDraft locally, ContinueDraft for an account's entry.
+    Continue { account: String, entry: String, conversation: Option<String>, local: bool, at: [u64; 3] },
     /// A folder named for a role (SetMailboxRole).
     Role,
     /// A Gmail label made, renamed, deleted or taken back, or what deleting one would do.
@@ -93,6 +92,7 @@ impl Pending {
             Pending::Mail(r) if let Req::Know(k) = &**r => k.is_read(),
             Pending::Mail(_) => true,
             Pending::Compose(a) => a.local(),
+            Pending::Continue { local, .. } => *local,
             Pending::OpenCodeStatus => true,
             Pending::FollowUps => true,
             Pending::QuietList => true,

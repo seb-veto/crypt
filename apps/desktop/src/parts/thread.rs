@@ -2718,8 +2718,14 @@ fn message_actions<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, 
 
 /// A message kept in its account's Drafts: the person's reply, still being written.
 pub fn is_draft(mail: &Mail, m: &ReaderMessage) -> bool {
-    let boxes = &mail.directory().boxes;
-    m.header.mailboxes.iter().any(|b| boxes.iter().any(|x| x.id == *b && crate::mail::dir::Role::of(&x.role) == crate::mail::dir::Role::Drafts))
+    mail.reader().key.as_ref().is_some_and(|key| {
+        mail.directory().boxes_of(&key.account).any(|b| crate::mail::dir::Role::of(&b.role) == crate::mail::dir::Role::Drafts && m.header.mailboxes.contains(&b.id))
+    })
+}
+
+/// A draft continued here and then discarded: hidden until its account's copy is deleted.
+pub fn set_aside(mail: &Mail, m: &ReaderMessage) -> bool {
+    mail.reader().key.as_ref().is_some_and(|key| mail.draft_set_aside(&key.account, &m.header.id))
 }
 
 /// Whether a message shown in full may show now: its text is here (or there's a reason it
@@ -2825,13 +2831,13 @@ fn pending_header(k: &Kit, mail: &Mail, s: &Summary, look: ReaderLook) -> El {
 /// A draft in the conversation, in the person's own voice and marked as one: what's written so
 /// far, quietly, and pressing it carries on writing it in the composer, in place, as a reply
 /// to the message it answers.
-fn draft_message<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage, look: ReaderLook, parent: Option<String>) -> El {
+fn draft_message<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage, look: ReaderLook, _parent: Option<String>) -> El {
     let i = theme::ink(k.dark);
     let h = &m.header;
     // What the person wrote, without the history a draft quotes.
     let written: Option<String> = (m.content == ContentState::Loaded).then(|| h.text.as_deref().map(quote::split)).flatten().map(|s| s.shown.iter().filter(|b| b.level == 0 && b.kind == Kind::Text).map(|b| b.text.clone()).collect::<Vec<_>>().join("\n\n")).filter(|t| !t.trim().is_empty());
-    let shown = written.clone().unwrap_or_else(|| h.preview.trim().to_owned());
-    let kept = written.clone();
+    let shown = written.unwrap_or_else(|| h.preview.trim().to_owned());
+    let target = mail.reader().key.clone().map(|thread| Event::ContinueDraftCard { thread, entry: h.id.clone() });
     let words: String = shown.split_whitespace().take(12).collect::<Vec<_>>().join(" ");
     let top = row()
         .key("header")
@@ -2869,8 +2875,12 @@ fn draft_message<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage, look: ReaderL
         .cursor(rune::Cursor::Pointer)
         .child(body)
         .on_press_tx({
-            let (parent, kept) = (parent.clone(), kept.clone());
-            move |s: &mut S, tx: &mut Tx| continue_draft::<S>(s, tx, &parent, &kept)
+            let target = target.clone();
+            move |s: &mut S, tx: &mut Tx| {
+                if let Some(event) = &target {
+                    s.send(event.clone(), tx);
+                }
+            }
         });
     // The heading is part of what continues it under the pointer, and stays a heading of its
     // own for VoiceOver; the keys use the button.
@@ -2887,32 +2897,17 @@ fn draft_message<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage, look: ReaderL
         .hover(i2.hover)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| continue_draft::<S>(s, tx, &parent, &kept))
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            if let Some(event) = &target {
+                s.send(event.clone(), tx);
+            }
+        })
         // A pointer target for the eye; to VoiceOver a group holding the heading and the button.
         .role("group")
         .label("Your draft")
         .child(top)
         .child(k.interactive(b.mx(0.0).px(0.0).my(0.0).py(0.0)));
     whole
-}
-
-/// Carries on writing a draft in the composer in place, as a reply to the message it answers,
-/// with its words where the composer opened empty.
-fn continue_draft<S: Host>(s: &mut S, tx: &mut Tx, parent: &Option<String>, kept: &Option<String>) {
-    match parent {
-        Some(p) => s.send(Event::ReplyTo(p.clone(), Mode::Reply), tx),
-        None => s.send(Event::OpenReply, tx),
-    }
-    // The composer takes the draft's words where it opened empty.
-    if let Some(t) = kept
-        && s.composer().draft.is_some()
-    {
-        let e = s.compose_edit(crate::compose::Field::Body);
-        if e.text.trim().is_empty() {
-            *e = rune::TextEdit::new(t.clone());
-            s.compose_edited(crate::compose::Field::Body, tx);
-        }
-    }
 }
 
 fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessage, look: ReaderLook) -> El {
@@ -3477,7 +3472,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     let composing = matches!(mail.reply(), Reply::Open { thread } if thread == key);
     for (idx, m) in page.messages.iter().enumerate() {
         let id = &m.header.id;
-        if composing && is_draft(mail, m) {
+        if is_draft(mail, m) && (composing || set_aside(mail, m)) {
             continue;
         }
         if mail.shows_in_full(page, idx) {
@@ -3489,9 +3484,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
             }
             // One message that can't be drawn says so; the rest of the page draws (shield).
             let drawn = shield::failed(id).is_none().then(|| shield::run(id, "draw", || if is_draft(mail, m) {
-                // The message it answers: the newest before it that isn't a draft.
-                let parent = page.messages[..idx].iter().rev().find(|x| !is_draft(mail, x)).map(|x| x.header.id.clone());
-                draft_message::<S>(k, mail, m, look, parent).mx(0.0).px(0.0)
+                draft_message::<S>(k, mail, m, look, None).mx(0.0).px(0.0)
             } else {
                 message::<S>(k, mail, html, key, m, look)
             })).flatten();

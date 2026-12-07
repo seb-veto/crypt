@@ -54,6 +54,47 @@ pub fn shortened(t: &str) -> String {
     if t.chars().count() <= 60 { t.to_owned() } else { format!("{}…", t.chars().take(60).collect::<String>()) }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn org_2111_continue_draft_keeps_saved_signature_only_reply() {
+        let mut c = Composer::new(None);
+        let signature = "\n\n-- \nObservatory desk";
+        let saved = Draft {
+            id: "observatory-draft".to_owned(),
+            account: "observatory".to_owned(),
+            server: inbox_api::DraftServer::Local,
+            other: None,
+            account_words: None,
+            mode: Mode::Reply,
+            thread: Some(("observatory".to_owned(), "booking".to_owned())),
+            revision: 1,
+            fields: Fields {
+                body: signature.to_owned(),
+                signature: signature.to_owned(),
+                to: vec!["telescope@observatory.example".to_owned()],
+                ..Fields::default()
+            },
+            engine: true,
+            parent: Some("booking-request".to_owned()),
+            begun_in: None,
+        };
+        assert!(saved.is_empty());
+        c.outbox.drafts.push(saved.clone());
+        c.load(saved.clone());
+        assert!(!c.close());
+        assert_eq!(c.outbox.draft(&saved.id), Some(&saved));
+        assert!(c.outbox.take_queue().is_empty());
+
+        c.outbox.discard(&saved.id, 0);
+        assert!(matches!(c.outbox.take_queue().as_slice(), [(Command::DiscardDraft { id, .. }, _)] if *id == saved.id));
+        assert!(c.outbox.undo_discard().is_none());
+        assert!(matches!(c.outbox.take_queue().as_slice(), [(Command::UndoDiscardDraft { id, .. }, _)] if *id == saved.id));
+    }
+}
+
 /// A forward's block over the original starts with this line.
 pub const FORWARD_MARK: &str = "---------- Forwarded message ----------";
 pub const CANT_SEND: &str = "No outgoing account is available.";
@@ -3223,6 +3264,10 @@ pub struct Composer {
     dirty: Option<Instant>,
     /// The first change since the last save (`SAVE_WITHIN` counts from it).
     dirty_first: Option<Instant>,
+    /// Only a new, never-saved draft can be dropped for being empty.
+    fresh: bool,
+    /// An existing draft opened with no edits: don't settle or rewrite its saved fields.
+    untouched_saved: bool,
     /// Drafts already told they're over the account's 4 MB and kept on this Mac (said once).
     pub told_large: HashSet<String>,
     pub outbox: Outbox,
@@ -3320,6 +3365,8 @@ impl Composer {
             people_hidden: false,
             dirty: None,
             dirty_first: None,
+            fresh: false,
+            untouched_saved: false,
             told_large: HashSet::new(),
             outbox: Outbox::open(profile),
             revision: 0,
@@ -3374,20 +3421,33 @@ impl Composer {
         self.glide_began.is_some_and(|at| at.elapsed() < Duration::from_millis(450))
     }
 
-    /// Shows `d` in the fields, caret and all.
-    pub fn load(&mut self, mut d: Draft) {
+    /// Shows a saved draft in the fields, without normalizing its saved recipients.
+    pub fn load(&mut self, d: Draft) {
+        self.load_fields(d, false);
+    }
+
+    /// Opens a newly begun draft. An empty one may still be dropped when left.
+    pub fn load_new(&mut self, mut d: Draft) {
+        let f = &mut d.fields;
+        one_each(&mut f.to, &mut f.cc, &mut f.bcc);
+        self.load_fields(d, true);
+    }
+
+    fn load_fields(&mut self, d: Draft, fresh: bool) {
         self.later_open = false;
         self.recipients_open = false;
         self.drop_over = false;
         self.later = TextEdit::new("");
+        if !fresh {
+            self.prefill = None;
+            self.original.clear();
+            self.files_wait = None;
+        }
         self.asked_no_subject = false;
         self.asked_no_file = false;
         self.asked_from = None;
         self.files_all = false;
         self.files_checked = None;
-        // A draft saved before recipients were a set (or by another app) may name someone twice.
-        let fl = &mut d.fields;
-        one_each(&mut fl.to, &mut fl.cc, &mut fl.bcc);
         let f = &d.fields;
         self.to = TextEdit::new(f.typing[0].clone());
         self.cc = TextEdit::new(f.typing[1].clone());
@@ -3408,6 +3468,8 @@ impl Composer {
             }
         }
         self.draft = Some(d);
+        self.fresh = fresh;
+        self.untouched_saved = !fresh;
         self.dirty = None;
         self.dirty_first = None;
         self.hand_over_files();
@@ -3746,6 +3808,7 @@ impl Composer {
 
     /// A change to the open draft: saved after a pause, or within `SAVE_WITHIN` at most.
     fn touch(&mut self) {
+        self.untouched_saved = false;
         let now = Instant::now();
         self.dirty = Some(now);
         self.dirty_first.get_or_insert(now);
@@ -3791,6 +3854,7 @@ impl Composer {
     }
 
     pub fn save_now(&mut self) {
+        self.untouched_saved = false;
         self.dirty = None;
         self.dirty_first = None;
         // Sent from another device: the engine ended the draft; saving would bring it back.
@@ -3799,6 +3863,7 @@ impl Composer {
         }
         self.collect();
         if let Some(mut d) = self.draft.take() {
+            self.fresh &= d.is_empty();
             self.outbox.save(&mut d);
             self.draft = Some(d);
         }
@@ -4090,8 +4155,6 @@ impl Composer {
         }).sum()
     }
 
-    /// Closes the composer, keeping its draft (an empty one is dropped). Returns whether a
-    /// draft was kept.
     /// The open draft, as written now, taken out without saving: the engine ended it (sent
     /// elsewhere), so a save would bring it back.
     pub fn take_ended(&mut self) -> Option<Draft> {
@@ -4106,11 +4169,15 @@ impl Composer {
         Some(d)
     }
 
+    /// Sets the draft aside. Only an empty placeholder begun in this composer may be dropped.
+    /// Returns whether a save was needed.
     pub fn close(&mut self) -> bool {
         self.later_open = false;
         self.later = TextEdit::new("");
-        self.settle();
-        self.collect();
+        if !self.untouched_saved {
+            self.settle();
+            self.collect();
+        }
         self.keep_body();
         let Some(mut d) = self.draft.take() else { return false };
         self.dirty = None;
@@ -4122,7 +4189,10 @@ impl Composer {
             self.outbox.drafts.retain(|x| x.id != d.id);
             return false;
         }
-        if d.is_empty() {
+        if self.untouched_saved {
+            return false;
+        }
+        if self.fresh && d.is_empty() {
             self.outbox.drop_draft(&d.id);
             return false;
         }
