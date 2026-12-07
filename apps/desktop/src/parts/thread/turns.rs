@@ -713,7 +713,7 @@ pub(super) fn messages<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, pa
         }
     }
     // The person's draft here (not while the composer has it), as the reader draws one.
-    for (idx, m) in page.messages.iter().enumerate().filter(|(_, m)| is_draft(mail, m) && !composing) {
+    for (idx, m) in page.messages.iter().enumerate().filter(|(_, m)| is_draft(mail, m) && !composing && !super::set_aside(mail, m)) {
         let parent = page.messages[..idx].iter().rev().find(|x| !is_draft(mail, x)).map(|x| x.header.id.clone());
         let id = m.header.id.clone();
         let drawn = shield::failed(&id).is_none().then(|| shield::run(&id, "draw", || draft_message::<S>(k, mail, m, look, parent).mx(0.0).px(0.0))).flatten();

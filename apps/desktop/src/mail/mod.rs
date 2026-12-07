@@ -586,8 +586,8 @@ pub enum Effect {
     /// The open draft's Cc and Bcc shown, the keys in Cc.
     ShowCc,
     /// A pane's width changed by keys or the command menu.
-    /// Continue a server draft (a Drafts row the app didn't write) in the composer.
-    ContinueDraft { account: String, entry: String, conversation: Option<String>, had_text: bool },
+    /// Open a saved draft, by local draft ID or by provider entry ID on its account.
+    ContinueDraft { account: String, entry: String, conversation: Option<String>, local: bool },
     /// A mute or a block for the engine (mail/quiet.rs).
     Quiet(quiet::QuietAct),
     /// A contributed command (contributed.rs) on these conversations: the app runs it.
@@ -694,6 +694,8 @@ pub enum Event {
     /// A draft of the app's own, now in the composer's outbox, opened where it belongs (a reply
     /// in its conversation, a new message in the pane).
     OpenOwnDraft { id: String, account: String, conversation: Option<String> },
+    /// The exact saved provider entry represented by a card in this reader.
+    ContinueDraftCard { thread: Key, entry: String },
     CloseOverlay,
     CommandQuery(String),
     CommandMove(i32),
@@ -2767,6 +2769,9 @@ pub struct Mail {
     labels: LabelFold,
     /// The Drafts list, as the engine last listed it.
     draft_rows: Vec<inbox_api::DraftRow>,
+    /// Account drafts (account, entry) continued here and then discarded: their cards stay
+    /// hidden until the account's copy is deleted, so a discarded draft doesn't come back.
+    set_aside: std::collections::HashSet<(String, String)>,
     want_draft_rows: bool,
     draft_rows_busy: bool,
     /// Messages on their way, from the outbox.
@@ -3115,6 +3120,7 @@ impl Mail {
             months_busy: false,
             labels: LabelFold::default(),
             draft_rows: Vec::new(),
+            set_aside: std::collections::HashSet::new(),
             want_draft_rows: false,
             draft_rows_busy: false,
             sending: Vec::new(),
@@ -3977,6 +3983,20 @@ impl Mail {
     }
     pub fn draft_rows(&self) -> &[inbox_api::DraftRow] {
         &self.draft_rows
+    }
+    /// Hides (or, on Undo, shows again) the card of an account draft whose continuation was
+    /// discarded here.
+    pub fn set_draft_aside(&mut self, account: &str, entry: &str, aside: bool) {
+        let k = (account.to_owned(), entry.to_owned());
+        if aside {
+            self.set_aside.insert(k);
+        } else {
+            self.set_aside.remove(&k);
+        }
+    }
+    /// Whether this account draft was discarded here (its card stays hidden).
+    pub fn draft_set_aside(&self, account: &str, entry: &str) -> bool {
+        self.set_aside.contains(&(account.to_owned(), entry.to_owned()))
     }
     /// The Drafts list's cursor row.
     /// The row of the conversation open from Drafts: the cursor's, else the first that's its.
@@ -9875,20 +9895,18 @@ impl Mail {
             Event::OpenDraftRow(i) => {
                 let Some(row) = self.draft_rows.get(i).cloned() else { return fx };
                 self.draft_at = i;
-                match (row.local, row.conversation) {
-                    // A reply: its conversation opens with the draft at its foot.
-                    (true, Some(c)) => {
-                        let key = Key::new(row.account.clone(), c);
-                        self.set_selection(Selection::Reading { thread: key.clone(), focus: Focus::Reader });
-                        self.open_reader(key.clone(), true);
-                        self.set_reply(Reply::Open { thread: key.clone() });
-                        fx.push(Effect::Compose(ComposeAct::Open { mode: crate::compose::Mode::Reply, thread: Some(key) }));
-                    }
-                    // A new message: in the conversation's pane.
-                    (true, None) => fx.extend(self.step_inner(Event::OpenDraft(row.id), now)),
-                    // The server's own draft: continued as the app's own, in the composer (the
-                    // engine's ContinueDraft; its conversation opens if it can't be).
-                    (false, conversation) => fx.push(Effect::ContinueDraft { account: row.account.clone(), entry: row.id.clone(), conversation, had_text: !row.preview.trim().is_empty() }),
+                fx.push(Effect::ContinueDraft { account: row.account, entry: row.id, conversation: row.conversation, local: row.local });
+            }
+            Event::ContinueDraftCard { thread, entry } => {
+                // A queued press from a card that has gone away must not act on the new reader.
+                if self.reply == Reply::Closed
+                    && !self.draft_set_aside(&thread.account, &entry)
+                    && self.reader.key.as_ref() == Some(&thread)
+                    && self.reader.page.as_ref().filter(|p| p.key == thread).is_some_and(|p| {
+                        p.messages.iter().any(|m| m.header.id == entry && crate::parts::thread::is_draft(self, m))
+                    })
+                {
+                    fx.push(Effect::ContinueDraft { account: thread.account, entry, conversation: Some(thread.id), local: false });
                 }
             }
             Event::UndoSend(id) => fx.push(Effect::Compose(ComposeAct::UndoSend(id))),
@@ -9936,10 +9954,12 @@ impl Mail {
             Event::OpenOwnDraft { id, account, conversation } => match conversation {
                 Some(c) => {
                     let key = Key::new(account, c);
-                    self.set_selection(Selection::Reading { thread: key.clone(), focus: Focus::Reader });
-                    self.open_reader(key.clone(), true);
-                    self.set_reply(Reply::Open { thread: key.clone() });
-                    fx.push(Effect::Compose(ComposeAct::Open { mode: crate::compose::Mode::Reply, thread: Some(key) }));
+                    if self.open_key() != Some(&key) {
+                        self.set_selection(Selection::Reading { thread: key.clone(), focus: Focus::Reader });
+                        self.open_reader(key.clone(), true);
+                    }
+                    self.set_reply(Reply::Open { thread: key });
+                    fx.push(Effect::Compose(ComposeAct::OpenDraft(id)));
                 }
                 None => fx.extend(self.step_inner(Event::OpenDraft(id), now)),
             },
